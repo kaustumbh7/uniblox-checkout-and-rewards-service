@@ -55,7 +55,7 @@ def generate_coupon():
         milestone = next_unrewarded_milestone(orders_placed, n, rewarded)
         if milestone is None:
             raise ApiError(409, "NO_ELIGIBLE_MILESTONE",
-                           "Every milestone reached so far already has a coupon.",
+                           "No milestone without a coupon has been reached yet.",
                            {"orders_placed": orders_placed, "every_nth_order": n,
                             "next_milestone": next_milestone_after(orders_placed, n)})
         coupon = Coupon(code=f"SAVE{percent}-{secrets.token_hex(6).upper()}",

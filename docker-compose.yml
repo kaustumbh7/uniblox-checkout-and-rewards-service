@@ -13,7 +13,7 @@ services:
       timeout: 3s
       retries: 30
 
-  api:
+  api: &api
     build: .
     depends_on:
       db:
@@ -26,6 +26,14 @@ services:
     ports:
       - "8000:8000"
     command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+
+  # A second instance of the same service on port 8001, started only with
+  # `docker compose --profile two-instances up --build`.
+  api2:
+    <<: *api
+    profiles: ["two-instances"]
+    ports:
+      - "8001:8000"
 
   tests:
     build: .

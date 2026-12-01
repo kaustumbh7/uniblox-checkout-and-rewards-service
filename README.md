@@ -25,17 +25,34 @@ serves the API on <http://localhost:8000>. Interactive API documentation is at
 Data is kept in the `pgdata` volume. To start again from an empty database, run
 `docker compose down -v`.
 
+To run two instances of the service against the same database:
+
+```sh
+docker compose --profile two-instances up --build
+```
+
+This also starts `api2` on <http://localhost:8001>. Both instances run the
+migrations at start-up; an advisory lock makes them take turns. A cart created
+through one instance can be checked out through the other. Stop both with
+`docker compose --profile two-instances down`.
+
 ## Run the tests
 
 ```sh
 docker compose run --rm --build tests
 ```
 
-The test suite (106 tests) creates its own database, `shop_test`, and empties it
+The test suite (114 tests) creates its own database, `shop_test`, and empties it
 before each test. It starts the real application in a background thread and
 sends real HTTP requests to it. The concurrency tests send many requests at the
-same moment, so they really overlap inside PostgreSQL. The test environment sets
-`REWARD_EVERY_NTH_ORDER=3` so that milestones are quick to reach.
+same moment, so they really overlap inside PostgreSQL; four of them run a second
+time with the requests split between that server and a second instance started
+as a separate process. `tests/test_failures.py` holds row locks from its own
+database connection to force a lock timeout and a deadlock, and forces an
+unexpected exception mid-checkout. `tests/test_migrations.py` runs six
+`alembic upgrade head` processes at once on a fresh database. The test
+environment sets `REWARD_EVERY_NTH_ORDER=3` so that milestones are quick to
+reach, and `LOCK_TIMEOUT_MS=1500` so that the timeout test is quick.
 
 ## Configuration
 
@@ -44,6 +61,7 @@ same moment, so they really overlap inside PostgreSQL. The test environment sets
 | `DATABASE_URL` | set in `docker-compose.yml` | SQLAlchemy URL of the PostgreSQL database. |
 | `REWARD_EVERY_NTH_ORDER` | `5` | *n*: a coupon can be generated after every *n*th order. Must be at least 1. |
 | `REWARD_DISCOUNT_PERCENT` | `10` | *x*: the percentage discount of a newly generated coupon. Must be an integer from 1 to 100. |
+| `LOCK_TIMEOUT_MS` | `5000` | How long a request waits for a database row lock before giving up with 503 `LOCK_TIMEOUT`, in milliseconds. Must be at least 1. |
 
 To run with other values: `REWARD_EVERY_NTH_ORDER=3 docker compose up --build`.
 
@@ -89,7 +107,7 @@ Authentication is not implemented.
 | `GET /admin/coupons` | List all coupons, ordered by milestone. | 200 | |
 | `GET /admin/orders` | List all orders, oldest first. | 200 | |
 | `GET /admin/report` | Items sold per product, gross revenue, total discount, net revenue, coupon counts, total orders and the next milestone. | 200 | |
-| `PATCH /admin/products/{product_id}` body `{"price_cents": 2999, "stock": 10}` | Change the price (1 to 10^12 cents), the stock (0 to 10^9), or both. Useful for trying out the "price or stock changed before checkout" cases. | 200 | 404 `PRODUCT_NOT_FOUND`; 422 `VALIDATION_ERROR` |
+| `PATCH /admin/products/{product_id}` body `{"price_cents": 2999, "stock": 10}` | Change the price (1 to 10^12 cents), the stock (0 to 10^9), or both. Useful for trying out the "price or stock changed before checkout" cases. | 200 | 404 `PRODUCT_NOT_FOUND`; 422 `VALIDATION_ERROR`; 503 `LOCK_TIMEOUT` |
 
 `GET /health` returns `{"status": "ok"}` when the database answers.
 
@@ -111,9 +129,9 @@ Authentication is not implemented.
 | `COUPON_ALREADY_REDEEMED` | 409 | The coupon has already been used by another order. |
 | `PRICE_CHANGED` | 409 | The current total differs from `expected_total_cents`. `details.current` holds the full current cart breakdown. |
 | `NO_ELIGIBLE_MILESTONE` | 409 | No milestone without a coupon has been reached yet. |
-| `LOCK_TIMEOUT` | 503 | The request waited more than 5 seconds for a database lock, or PostgreSQL detected a deadlock. Nothing was changed; it is safe to retry. |
+| `LOCK_TIMEOUT` | 503 | The request waited longer than `LOCK_TIMEOUT_MS` (5 seconds by default) for a database lock, or PostgreSQL chose it as the victim of a deadlock. Nothing was changed; it is safe to retry. The server log records which of the two it was. |
 | `HTTP_ERROR` | other | Any other HTTP-level error raised by the framework. |
-| `INTERNAL_ERROR` | 500 | An unexpected error. No internal details are returned; the error is logged. |
+| `INTERNAL_ERROR` | 500 | An unexpected error. No internal details are returned; the error is logged with its traceback, and its transaction is rolled back. |
 
 ## Walkthrough
 
@@ -308,6 +326,7 @@ app/carts.py      cart endpoints and lock_cart
 app/checkout.py   checkout and GET /orders/{id}
 app/admin.py      coupon generation, listings and the report
 app/seed.py       the five seed products
+alembic/env.py    runs migrations under an advisory lock
 alembic/versions/0001_initial_schema.py   the schema and every named constraint
 tests/            live-server tests, including tests/test_concurrency.py
 ```

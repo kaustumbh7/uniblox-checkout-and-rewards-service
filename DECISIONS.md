@@ -24,7 +24,7 @@ one honestly:
 | 2 | A cart produces at most one order. | Constraint-backed | `lock_cart` (`app/carts.py`) serialises checkouts of one cart, and checkout refuses a cart whose status is `CHECKED_OUT`. Backstop: `uq_orders_cart_id`. | `test_parallel_checkouts_of_one_cart_with_different_keys`, `test_different_key_on_checked_out_cart` |
 | 3 | Retrying a checkout never creates a second order and never decrements stock twice. | Transaction logic | The cart lock makes a retry wait for the first attempt; it then sees `CHECKED_OUT` and `replay_order` returns the stored order without writing anything. | `test_parallel_retries_create_one_order`, `test_retry_with_same_key_returns_same_order`, `test_retry_of_coupon_checkout_replays` |
 | 4 | A coupon is redeemed by at most one order. | Constraint-backed | `build_quote` locks the coupon row and refuses a `REDEEMED` coupon. Backstops: `uq_orders_coupon_code` (no two orders carry the same code), `uq_coupons_redeemed_order_id`, and `ck_coupons_redeemed_has_order` (a coupon is `REDEEMED` exactly when it points at an order). | `test_two_checkouts_race_for_one_coupon`, `test_many_checkouts_race_for_one_coupon`, `test_coupon_discount_applied_and_redeemed_once` |
-| 5 | A failed checkout changes nothing: no stock taken, no coupon consumed, no order written. | Transaction logic | All of checkout runs inside one `with transaction()` block (`app/db.py`). Every failure raises, and the block rolls back everything. | `test_insufficient_stock_fails_whole_checkout`, `test_failed_checkout_does_not_consume_coupon`, `test_price_mismatch_does_not_consume_coupon`, `test_unknown_coupon_fails_checkout`, the stock checks in the coupon race tests |
+| 5 | A failed checkout changes nothing: no stock taken, no coupon consumed, no order written. | Transaction logic | All of checkout runs inside one `with transaction()` block (`app/db.py`). Every failure raises, and the block rolls back everything. | `test_insufficient_stock_fails_whole_checkout`, `test_failed_checkout_does_not_consume_coupon`, `test_price_mismatch_does_not_consume_coupon`, `test_unknown_coupon_fails_checkout`, the stock checks in the coupon race tests, and for a lock timeout, a deadlock and an unexpected exception the three tests in `tests/test_failures.py` |
 | 6 | At most one coupon exists per milestone. | Constraint-backed | `generate_coupon` (`app/admin.py`) takes a PostgreSQL advisory transaction lock, so only one generation runs at a time. Backstop: `uq_coupons_milestone`. | `test_parallel_coupon_generation_yields_one_per_milestone`, `test_one_coupon_per_milestone`, `test_skipped_milestones_are_filled_one_per_call` |
 | 7 | An order is immutable and self-describing. | By construction | Order lines store copies of the product name and unit price, plus the coupon code, percent and discount. No code updates or deletes `orders` or `order_items`. There are no triggers or permissions preventing it. | `test_order_is_a_snapshot` |
 | 8 | `total = subtotal - discount` and `0 <= discount <= subtotal`; all money is integer cents. | Constraint-backed | `discount_cents` (`app/money.py`) rounds down and cannot exceed the subtotal. Backstops: `ck_orders_total_is_subtotal_minus_discount`, `ck_orders_discount_range`, and `BIGINT` money columns. | `test_discount_cents`, `test_discount_rejects_out_of_range`, `test_coupon_discount_applied_and_redeemed_once` |
@@ -130,8 +130,9 @@ and never makes a total negative. The rest was chosen:
   endpoint and makes failures harder to explain.
 - **Consequences.** Checkouts of the same popular product run one after another.
   Each holds its locks only for one short transaction, but a very hot product
-  would limit throughput (see section 8). A `lock_timeout` of 5 seconds turns a long
-  wait into 503 `LOCK_TIMEOUT` rather than a hung request.
+  would limit throughput (see section 8). A `lock_timeout` (`LOCK_TIMEOUT_MS`,
+  5 seconds by default) turns a long wait into 503 `LOCK_TIMEOUT` rather than a
+  hung request.
 
 ### 3.3 An idempotency key scoped to the cart; only successes remembered
 
@@ -266,7 +267,9 @@ in the order cart, products by ascending id, coupon.
 So no two transactions can wait on each other in a cycle.
 `test_overlapping_multi_product_checkouts_do_not_deadlock` runs 20 overlapping
 checkouts on the same two products, half of them added to the cart in the
-opposite order, and expects every one to succeed with no 503.
+opposite order, and expects every one to succeed with no 503. It has been
+mutation-checked: with products locked in cart order instead, it fails every
+time with deadlocks (section 9).
 
 **Why `READ COMMITTED` is enough.** Every value a decision depends on is read
 under a lock:
@@ -292,9 +295,38 @@ existing milestones are read fresh.
 queries see the same snapshot even while checkouts commit, and PostgreSQL would
 reject any write inside it.
 
-**Timeouts.** Each read-write transaction sets `lock_timeout = '5s'`. A request
-that waits longer, or that PostgreSQL picks as a deadlock victim, gets 503
-`LOCK_TIMEOUT`. Its transaction has rolled back, so a retry is safe.
+**Timeouts.** Each read-write transaction sets `lock_timeout` to
+`LOCK_TIMEOUT_MS` (5000 by default; the test service uses 1500). A request that
+waits longer (SQLSTATE `55P03`), or that PostgreSQL picks as a deadlock victim
+(`40P01`), gets 503 `LOCK_TIMEOUT`, and the SQLSTATE is logged as a warning.
+Its transaction has rolled back, so a retry is safe. Two tests in
+`tests/test_failures.py` hold product row locks from a connection of their own:
+
+- `test_checkout_waiting_on_a_locked_product_times_out` makes a checkout wait
+  past the timeout;
+- `test_checkout_chosen_as_deadlock_victim_changes_nothing` closes a real
+  deadlock cycle with the checkout, and makes the checkout the victim by
+  raising the test connection's own `deadlock_timeout`.
+
+Both expect the 503 envelope, the logged SQLSTATE, an open cart, unchanged
+stock and no order, and then 201 for the same `Idempotency-Key` once the lock
+is released. The deadlock test depends on PostgreSQL's default
+`deadlock_timeout` (1 second) being shorter than `LOCK_TIMEOUT_MS`; it asserts
+that, and checks the SQLSTATE, so it cannot silently pass as a plain timeout.
+
+**Migrations.** Every `api` container runs `alembic upgrade head` when it
+starts. `alembic/env.py` takes `pg_advisory_xact_lock` inside Alembic's own
+transaction, so instances starting together migrate one at a time: the first
+migrates and commits, and the others then find the database at head and do
+nothing. The lock has to be taken inside `context.begin_transaction()`: taken
+on the connection before `context.configure()`, it opens a transaction that
+Alembic treats as the caller's, and Alembic then never commits it (tried; every
+process exited 0 and the schema was rolled back).
+`test_concurrent_upgrades_of_an_empty_database_all_succeed` starts six
+`alembic upgrade head` processes on an empty database and expects all to exit
+0 with the database at head. Without the lock it failed in every run (7 of 7),
+with 1 to 5 of the 6 processes exiting 1 on
+`pg_type_typname_nsp_index` (two of them creating the same table).
 
 ## 5. Money and rounding
 
@@ -331,7 +363,16 @@ that waits longer, or that PostgreSQL picks as a deadlock victim, gets 503
 - FastAPI's default validation errors are converted into this shape as
   `VALIDATION_ERROR`, with one `{field, message}` entry per problem. Unknown
   routes become `NOT_FOUND`. Unexpected exceptions become `INTERNAL_ERROR` with
-  no internal detail; they are logged on the server.
+  no internal detail; they are logged on the server with the traceback. This
+  is done by an HTTP middleware in `app/errors.py`, not by
+  `@app.exception_handler(Exception)`: Starlette runs that handler in its
+  outermost middleware, which sends the 500 and then re-raises, and uvicorn
+  then closes the connection, so the client's next request on it was reset
+  (section 9). `test_unexpected_error_mid_checkout_is_a_500_and_changes_nothing`
+  raises inside the checkout transaction after its writes are flushed, and
+  checks the envelope, that nothing leaked or was written, that the pool got
+  its connection back, that the same client carries on, and that the error was
+  logged once, by the app.
 - Status rules: 404 when a resource named in the URL does not exist; 409 when
   the request is valid but conflicts with the current state; 422 when the
   request itself is invalid; 503 when a lock wait times out or a deadlock is
@@ -347,7 +388,9 @@ that waits longer, or that PostgreSQL picks as a deadlock victim, gets 503
 
 **Implemented.** Every endpoint in the README, the migration with named
 constraints, seed data, the money rules, idempotent checkout, coupons, the
-report, and 106 tests including parallel-request tests against PostgreSQL.
+report, and 114 tests including parallel-request tests against PostgreSQL,
+tests of the 503 and 500 paths (`tests/test_failures.py`), the main races run
+across two app processes, and a concurrent-migration test.
 
 **Deferred**, on purpose: authentication and authorisation for `/admin`;
 customer accounts; payment; coupon expiry; order cancellation and refunds;
@@ -367,26 +410,48 @@ pagination of the listings; creating or deleting products.
   database does not forbid it.
 - Idempotency keys are kept for as long as the order exists and are only
   compared within one cart.
-- There is no automated test that expects the `LOCK_TIMEOUT` response. It was
-  observed once, when the lock-strength test below failed before its fix (a cart
-  edit waited 5 seconds and got 503 `LOCK_TIMEOUT`), but no test asserts it.
-- When an unexpected database error reached the generic 500 handler, the test
-  client sometimes saw the connection reset instead of the 500 error body. The
-  bounds above removed the known way to trigger this, but the cause in the
-  500 path has not been investigated.
-- Every `api` container runs `alembic upgrade head` when it starts. That is fine
-  for one instance; several instances starting at once could race on the
-  migration.
-- The tests run one app process. All coordination is in PostgreSQL, so more
-  processes should behave the same, but that has not been tested.
+- `LOCK_TIMEOUT` is one code for two causes, a lock wait that timed out and a
+  deadlock. The client is told to retry either way; only the server log (the
+  SQLSTATE) tells them apart.
+- Every `api` container still runs `alembic upgrade head` when it starts. The
+  advisory lock makes that safe, but a migration that is slow, or not backward
+  compatible with the code still running, would still need a separate release
+  step.
+- The multi-instance tests use two processes started by the test harness inside
+  one container, talking to one PostgreSQL. They do not cover a load balancer,
+  network failures between the app and the database, PgBouncer, or more than
+  two instances (section 8).
+- Only two of the four races were mutation-checked specifically across
+  instances (section 9); the other two run across instances but were not shown
+  to fail there under a process-local mutation.
 
 ## 8. Several instances and production scale
 
 **What already holds.** All state and all locking live in PostgreSQL: row locks,
-the advisory lock, constraints and transactions. Nothing depends on memory in
-the app process, so several instances behind a load balancer keep every
-invariant. Seeding uses `INSERT ... ON CONFLICT DO NOTHING`, so instances can
-start together.
+the advisory locks, constraints and transactions. Nothing depends on memory in
+the app process. Seeding uses `INSERT ... ON CONFLICT DO NOTHING` and migrations
+take an advisory lock (section 4), so instances can start together.
+
+**What is tested.** `tests/conftest.py` starts a second app instance as its own
+OS process, with its own connection pool, against the test database. Four race
+tests in `tests/test_concurrency.py` take a `racers` fixture and run twice:
+once against the in-process server, and once with the racing requests
+alternating between the two processes, with the same assertions:
+
+- `test_concurrent_checkouts_never_oversell[two_instances]`
+- `test_parallel_retries_create_one_order[two_instances]`
+- `test_many_checkouts_race_for_one_coupon[two_instances]`
+- `test_parallel_coupon_generation_yields_one_per_milestone[two_instances]`
+
+`test_concurrent_upgrades_of_an_empty_database_all_succeed` covers instances
+starting together. To see two instances by hand,
+`docker compose --profile two-instances up --build` also starts `api2` on
+port 8001 against the same database; stop it with
+`docker compose --profile two-instances down`.
+
+**What is still only argued.** Behaviour behind a real load balancer, under
+network partitions or dropped database connections, with PgBouncer, and at
+more than two instances or production load.
 
 **What would change.**
 
@@ -398,7 +463,8 @@ start together.
   20). With many instances, PgBouncer in transaction mode would be needed. The
   advisory lock is transaction-scoped, which works with transaction pooling;
   `SET LOCAL lock_timeout` is also transaction-scoped.
-- **Migrations** would run as one release step instead of in every container.
+- **Migrations** would run as one release step instead of in every container;
+  the advisory lock only makes the current approach safe.
 - **Reporting** would move to a read replica, or to totals maintained as orders
   are written, once scanning all orders becomes slow.
 - **Payment** would become a state machine: create a pending order and reserve
@@ -453,16 +519,47 @@ start together.
     new test failed with 503 `LOCK_TIMEOUT` after 5 seconds before the fix.
   - A whitespace-only coupon code was treated as an unknown coupon instead of
     invalid input. Fixed by trimming before the length check.
+- Findings from a later session that closed four weaknesses this document
+  used to list:
+  - **The "connection reset" after a 500 was a server defect, not a test
+    artefact.** The catch-all handler was registered with
+    `@app.exception_handler(Exception)`. Starlette runs such a handler in
+    `ServerErrorMiddleware`, which sends the handler's response and then
+    re-raises the exception ("so servers can log it"). uvicorn, seeing an
+    exception after the response had started, logged "Exception in ASGI
+    application" and closed the connection. The 500 carried no
+    `Connection: close`, so httpx reused the connection, and the next request
+    on it failed with `ECONNRESET`. Evidence: forcing an exception inside
+    checkout, the 500 body arrived every time (200 of 200), and the next
+    request on the same client was reset in 175 of 200 tries (2 more got
+    "server disconnected"); with the product-id bound temporarily lifted,
+    every reset was the request right after a 500, never the 500 itself.
+    Each 500 was also logged twice, by the app and by uvicorn. After moving the
+    catch-all into an HTTP middleware, the same probe gave 90 of 90 500s and
+    no resets.
+  - A transaction-level advisory lock for migrations is only correct inside
+    Alembic's transaction; the first placement tried (before
+    `context.configure()`) made every migration exit 0 and commit nothing.
+  - The oversell test needed strengthening for the two-instance case: with a
+    process-local lock in place of the product row lock, a single round of
+    the race was caught in only 1 of 3 runs, so it now repeats five rounds.
+  - One full-suite run reported 4 failures because `docker compose run`
+    without `--build` had reused an image built for a throwaway probe. The
+    commit made just before it was re-checked with `--build` and was green.
+    From then on, every run used an image built from the files under test.
 - **Mutation checks.** To prove the concurrency tests can fail, each lock was
   removed in turn, the tests were run, and the change was reverted:
 
   | Mutation | Result |
   |---|---|
-  | Remove `FOR UPDATE` on products in `build_quote` (now `FOR NO KEY UPDATE`; removing it was re-checked after that change and is still caught) | `test_concurrent_checkouts_never_oversell` failed in 5 of 5 runs: 3 orders succeeded as expected, but some losers got 500 instead of 409. Every 500 was `ck_products_stock_non_negative` rejecting the decrement, so stock was never oversold; the constraint caught it. |
+  | Remove `FOR UPDATE` on products in `build_quote` (now `FOR NO KEY UPDATE`; removing it was re-checked after that change and is still caught; this was before the test was repeated over five rounds) | `test_concurrent_checkouts_never_oversell` failed in 5 of 5 runs: 3 orders succeeded as expected, but some losers got 500 instead of 409. Every 500 was `ck_products_stock_non_negative` rejecting the decrement, so stock was never oversold; the constraint caught it. |
   | Remove `FOR UPDATE` in `lock_cart` | Three tests failed in 4 of 4 runs. Parallel retries got `[201, 409 × 9]` instead of one 201 and nine 200 replays. Parallel checkouts of one cart with different keys got `[201, 500 × 5]`, the 500s being `uq_orders_cart_id`. In the edit-versus-checkout race, a cart edit succeeded after the cart had been checked out. |
   | Remove `FOR UPDATE` on the coupon | The planned two-cart race test still passed in 3 of 3 runs, because two requests rarely overlap in the few milliseconds that matter. A stronger test (10 rounds of 4 carts racing for one coupon) was added; it failed in 3 of 3 runs with `[201, 409, 409, 500]`, the 500 being `uq_orders_coupon_code`. With that constraint also dropped, all four checkouts redeemed the same coupon. |
   | Remove the advisory lock in coupon generation | The planned single-burst test failed in only 2 of 3 runs, so it was repeated over five milestones; it then failed in 5 of 5 runs, with between one and six 500s from `uq_coupons_milestone`. |
   | Lock each product in its own statement, in the order the items were added to the cart (`ORDER BY ctid` on `cart_items`), instead of one statement in ascending id order | `test_overlapping_multi_product_checkouts_do_not_deadlock` failed in 14 of 14 runs. In 8 runs where the server log was counted, 16 or 17 of the 20 checkouts got 503 `LOCK_TIMEOUT`: between 2 and 11 per run were deadlock victims (SQLSTATE `40P01`) and the rest timed out (`55P03`) queued behind them. Reverted, the test passed in 10 of 10 runs. |
+  | Replace the advisory lock in coupon generation with a `threading.Lock` inside each process (passes on one process, should fail on two) | `test_parallel_coupon_generation_yields_one_per_milestone[one_instance]` passed and `[two_instances]` failed in 3 of 3 runs, with 500s from `uq_coupons_milestone`. |
+  | Replace the product row lock with a `threading.Lock` around each process's checkout | `test_concurrent_checkouts_never_oversell[two_instances]` failed in only 1 of 3 runs with one round of the race; after repeating it for five rounds, in 6 of 6 runs, with 500s from `ck_products_stock_non_negative`. `[one_instance]` passed every time, as expected. |
+  | Remove the advisory lock in `alembic/env.py` | `test_concurrent_upgrades_of_an_empty_database_all_succeed` failed in 7 of 7 runs: 1 to 5 of the 6 processes exited 1 with a `UniqueViolation` on `pg_type_typname_nsp_index`. |
   | Use `READ COMMITTED` instead of the snapshot in the report (extra check) | `test_report_consistent_while_checkouts_run` failed in 5 of 5 runs: items sold and total orders were read at different moments and disagreed by one. |
 
 - > **TODO (candidate):** add a real example, from your own work on this
@@ -471,13 +568,10 @@ start together.
 
 ## 10. What to examine first with two more hours
 
-1. Add a test for `LOCK_TIMEOUT`: hold a product lock from a test connection
-   and check that a checkout returns 503 after the timeout, with nothing
-   changed.
-2. Run the concurrency tests against two app processes at once, to show that
-   nothing depends on a single process.
-3. Replace the lock-then-update stock path with a conditional atomic update and
+1. Replace the lock-then-update stock path with a conditional atomic update and
    measure throughput on one hot product.
-4. Decide what should happen to milestones when n changes, and record the n
+2. Decide what should happen to milestones when n changes, and record the n
    used on each coupon.
-5. Add authentication to `/admin` and rate limiting to coupon redemption.
+3. Add authentication to `/admin` and rate limiting to coupon redemption.
+4. Run the two-instance race tests through PgBouncer in transaction mode and
+   behind a load balancer, to cover what section 8 still only argues.

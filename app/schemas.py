@@ -8,6 +8,12 @@ class ItemQuantity(BaseModel):
     quantity: StrictInt = Field(ge=1, le=1000)
 
 
+class CheckoutRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_total_cents: StrictInt = Field(ge=0)
+    coupon_code: str | None = Field(default=None, min_length=1, max_length=64)
+
+
 class ProductUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     price_cents: StrictInt | None = Field(default=None, gt=0)

@@ -1,5 +1,8 @@
 import threading
+import uuid
 from typing import Callable, TypeVar
+
+import httpx
 
 T = TypeVar("T")
 
@@ -48,3 +51,28 @@ def cart_total(client, cart_id: str, coupon: str | None = None) -> int:
     r = client.get(f"/carts/{cart_id}", params=params)
     assert r.status_code == 200, r.text
     return r.json()["total_cents"]
+
+
+def stock_of(client, product_id: int) -> int:
+    return next(p["stock"] for p in client.get("/products").json() if p["id"] == product_id)
+
+
+def checkout(client, cart_id: str, *, key: str | None = None, coupon: str | None = None,
+             expected_total: int | None = None) -> httpx.Response:
+    if expected_total is None:
+        expected_total = cart_total(client, cart_id, coupon)
+    body = {"expected_total_cents": expected_total}
+    if coupon is not None:
+        body["coupon_code"] = coupon
+    return client.post(f"/carts/{cart_id}/checkout", json=body,
+                       headers={"Idempotency-Key": key or str(uuid.uuid4())})
+
+
+def place_orders(client, count: int) -> list[dict]:
+    """Place `count` successful one-unit orders of product 2."""
+    orders = []
+    for _ in range(count):
+        r = checkout(client, new_cart(client, {2: 1}))
+        assert r.status_code == 201, r.text
+        orders.append(r.json())
+    return orders

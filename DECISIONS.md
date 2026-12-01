@@ -84,8 +84,8 @@ and never makes a total negative. The rest was chosen:
   is never silently ignored, because the customer would then pay more than they
   expected.
 - Codes are compared after trimming spaces and upper-casing, so
-  `" save10-abc "` matches `SAVE10-ABC`. An empty string is a validation error,
-  not "no coupon".
+  `" save10-abc "` matches `SAVE10-ABC`. An empty or whitespace-only string is
+  a validation error, not "no coupon".
 
 **Other choices.**
 
@@ -115,8 +115,9 @@ and never makes a total negative. The rest was chosen:
 ### 3.2 Pessimistic row locks in a fixed order
 
 - **Context.** Checkouts compete for stock and coupons.
-- **Options considered.** (a) `SELECT ... FOR UPDATE` on the rows that will be
-  changed, always in the same order. (b) Optimistic concurrency with a version
+- **Options considered.** (a) Row locks (`SELECT ... FOR UPDATE`, or
+  `FOR NO KEY UPDATE` for products) on the rows that will be changed, always in
+  the same order. (b) Optimistic concurrency with a version
   column and a retry loop. (c) `SERIALIZABLE` isolation with retry on
   serialization failure.
 - **Choice.** (a): lock the cart, then the products in ascending id, then the
@@ -248,10 +249,21 @@ Steps 4 to 6 are in `build_quote` (`app/quote.py`), which the cart view also
 uses without locks, so the previewed total and the charged total come from the
 same code.
 
-**Lock order.** Every transaction that takes more than one lock takes them in
-the order cart, products by ascending id, coupon. Cart edits lock only the cart.
-`PATCH /admin/products` locks only one product. Coupon generation takes only the
-advisory lock. So no two transactions can wait on each other in a cycle.
+**Lock order.** Every transaction that takes more than one row lock takes them
+in the order cart, products by ascending id, coupon.
+
+- Checkout locks its products `FOR NO KEY UPDATE`. That conflicts with other
+  checkouts and with any update of those rows, but not with the `FOR KEY SHARE`
+  lock PostgreSQL takes on a product when a `cart_items` row that references it
+  is inserted.
+- A cart edit locks its own cart `FOR UPDATE`. When it adds a new item, the
+  foreign key also takes a `FOR KEY SHARE` lock on that product. That lock never
+  waits for a checkout (`test_adding_a_product_does_not_wait_for_a_checkout_of_it`),
+  but it does wait for an in-flight `PATCH /admin/products` of the same product.
+- `PATCH /admin/products` locks one product `FOR UPDATE` and nothing else.
+- Coupon generation takes only the advisory lock.
+
+So no two transactions can wait on each other in a cycle.
 `test_overlapping_multi_product_checkouts_do_not_deadlock` runs 20 overlapping
 checkouts on the same two products, half of them added to the cart in the
 opposite order, and expects every one to succeed with no 503.
@@ -262,8 +274,8 @@ under a lock:
 - the cart status, under the cart lock;
 - the cart's items, which only cart edits change, and those take the cart lock
   first;
-- stock and price, read by `SELECT ... FOR UPDATE`, which in PostgreSQL returns
-  the latest committed version of the row once the lock is granted;
+- stock and price, read by `SELECT ... FOR NO KEY UPDATE`, which in PostgreSQL
+  returns the latest committed version of the row once the lock is granted;
 - the coupon status, also read with `FOR UPDATE`;
 - on a replay, the order, which was committed together with the `CHECKED_OUT`
   status that the cart lock made visible.
@@ -299,6 +311,16 @@ that waits longer, or that PostgreSQL picks as a deadlock victim, gets 503
   in section 1 enforce this in the database too.
 - PostgreSQL returns `SUM` over `BIGINT` as `NUMERIC`, which Python would read
   as a `Decimal`. The report casts its sums back to `BIGINT`.
+- Inputs are bounded so that no accepted value can overflow a column:
+  `price_cents` is 1 to 10^12 (ten billion in currency units), `stock` is 0 to
+  10^9, quantity is 1 to 1000, `expected_total_cents` is 0 to 2^63 − 1, and
+  product ids in the URL are 1 to 2^31 − 1. A line total is therefore at most
+  10^15 cents; even a cart holding a thousand different products would stay at
+  or below 10^18, under the `BIGINT` limit of about 9.2 × 10^18. Stock and product ids fit the 32-bit
+  `INTEGER` columns. A value outside these bounds is 422 `VALIDATION_ERROR`
+  before any database work.
+- The money columns are mapped as `BigInteger` in `app/models.py` to match the
+  migration (see section 9 for why this matters).
 
 ## 6. Error model
 
@@ -325,7 +347,7 @@ that waits longer, or that PostgreSQL picks as a deadlock victim, gets 503
 
 **Implemented.** Every endpoint in the README, the migration with named
 constraints, seed data, the money rules, idempotent checkout, coupons, the
-report, and 93 tests including parallel-request tests against PostgreSQL.
+report, and 106 tests including parallel-request tests against PostgreSQL.
 
 **Deferred**, on purpose: authentication and authorisation for `/admin`;
 customer accounts; payment; coupon expiry; order cancellation and refunds;
@@ -345,8 +367,13 @@ pagination of the listings; creating or deleting products.
   database does not forbid it.
 - Idempotency keys are kept for as long as the order exists and are only
   compared within one cart.
-- There is no automated test for the `LOCK_TIMEOUT` path; it was checked by
-  reading the code, not by forcing a 5-second wait.
+- There is no automated test that expects the `LOCK_TIMEOUT` response. It was
+  observed once, when the lock-strength test below failed before its fix (a cart
+  edit waited 5 seconds and got 503 `LOCK_TIMEOUT`), but no test asserts it.
+- When an unexpected database error reached the generic 500 handler, the test
+  client sometimes saw the connection reset instead of the 500 error body. The
+  bounds above removed the known way to trigger this, but the cause in the
+  500 path has not been investigated.
 - Every `api` container runs `alembic upgrade head` when it starts. That is fine
   for one instance; several instances starting at once could race on the
   migration.
@@ -411,12 +438,27 @@ start together.
   whitespace-only `Idempotency-Key` could not be sent at all, because httpx
   refuses such a header; the case was dropped, since servers trim header
   whitespace anyway.
+- Bugs found by the final code review, after all tasks were done:
+  - Large numbers returned 500. The migration declared the money columns as
+    `BIGINT`, but the generated models used plain `Mapped[int]`, which
+    SQLAlchemy treats as 32-bit `INTEGER`. So a price of 2^31 cents (about
+    21.5 million in currency units) or more, or a large product id in the URL,
+    failed in the database.
+    Fixed by mapping the money columns as `BigInteger` and bounding every input
+    (section 5), with tests written first that failed with 500 and a reset
+    connection.
+  - Checkout locked products `FOR UPDATE`. That also blocked the `FOR KEY SHARE`
+    lock taken when any cart adds that product, so adding to a cart could wait
+    behind a checkout, or time out with 503. Fixed with `FOR NO KEY UPDATE`; the
+    new test failed with 503 `LOCK_TIMEOUT` after 5 seconds before the fix.
+  - A whitespace-only coupon code was treated as an unknown coupon instead of
+    invalid input. Fixed by trimming before the length check.
 - **Mutation checks.** To prove the concurrency tests can fail, each lock was
   removed in turn, the tests were run, and the change was reverted:
 
   | Mutation | Result |
   |---|---|
-  | Remove `FOR UPDATE` on products in `build_quote` | `test_concurrent_checkouts_never_oversell` failed in 5 of 5 runs: 3 orders succeeded as expected, but some losers got 500 instead of 409. Every 500 was `ck_products_stock_non_negative` rejecting the decrement, so stock was never oversold; the constraint caught it. |
+  | Remove `FOR UPDATE` on products in `build_quote` (now `FOR NO KEY UPDATE`; removing it was re-checked after that change and is still caught) | `test_concurrent_checkouts_never_oversell` failed in 5 of 5 runs: 3 orders succeeded as expected, but some losers got 500 instead of 409. Every 500 was `ck_products_stock_non_negative` rejecting the decrement, so stock was never oversold; the constraint caught it. |
   | Remove `FOR UPDATE` in `lock_cart` | Three tests failed in 4 of 4 runs. Parallel retries got `[201, 409 × 9]` instead of one 201 and nine 200 replays. Parallel checkouts of one cart with different keys got `[201, 500 × 5]`, the 500s being `uq_orders_cart_id`. In the edit-versus-checkout race, a cart edit succeeded after the cart had been checked out. |
   | Remove `FOR UPDATE` on the coupon | The planned two-cart race test still passed in 3 of 3 runs, because two requests rarely overlap in the few milliseconds that matter. A stronger test (10 rounds of 4 carts racing for one coupon) was added; it failed in 3 of 3 runs with `[201, 409, 409, 500]`, the 500 being `uq_orders_coupon_code`. With that constraint also dropped, all four checkouts redeemed the same coupon. |
   | Remove the advisory lock in coupon generation | The planned single-burst test failed in only 2 of 3 runs, so it was repeated over five milestones; it then failed in 5 of 5 runs, with between one and six 500s from `uq_coupons_milestone`. |

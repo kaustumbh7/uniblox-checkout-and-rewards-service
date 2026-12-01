@@ -31,7 +31,7 @@ Data is kept in the `pgdata` volume. To start again from an empty database, run
 docker compose run --rm --build tests
 ```
 
-The test suite (93 tests) creates its own database, `shop_test`, and empties it
+The test suite (106 tests) creates its own database, `shop_test`, and empties it
 before each test. It starts the real application in a background thread and
 sends real HTTP requests to it. The concurrency tests send many requests at the
 same moment, so they really overlap inside PostgreSQL. The test environment sets
@@ -62,15 +62,16 @@ All amounts are integer cents. Every error uses the same shape:
 | `GET /products` | List products with price and stock. | 200 | |
 | `POST /carts` | Create an empty cart. | 201 | |
 | `GET /carts/{cart_id}` | View a cart with live prices, line totals, subtotal and per-line `available_stock` / `in_stock`. Optional `?coupon_code=` previews the discount; it reserves nothing. | 200 | 404 `CART_NOT_FOUND`; 422 `COUPON_NOT_FOUND`; 409 `COUPON_ALREADY_REDEEMED` |
-| `PUT /carts/{cart_id}/items/{product_id}` body `{"quantity": 2}` | Add an item or set its quantity (1 to 1000). It sets the quantity rather than adding to it, so a retried request leaves the same cart. | 200 (cart) | 404 `CART_NOT_FOUND`, `PRODUCT_NOT_FOUND`; 409 `INSUFFICIENT_STOCK`, `CART_ALREADY_CHECKED_OUT`; 422 `VALIDATION_ERROR` |
-| `DELETE /carts/{cart_id}/items/{product_id}` | Remove an item. Removing an item that is not in the cart also succeeds. | 204 | 404 `CART_NOT_FOUND`; 409 `CART_ALREADY_CHECKED_OUT` |
+| `PUT /carts/{cart_id}/items/{product_id}` body `{"quantity": 2}` | Add an item or set its quantity (1 to 1000). It sets the quantity rather than adding to it, so a retried request leaves the same cart. | 200 (cart) | 404 `CART_NOT_FOUND`, `PRODUCT_NOT_FOUND`; 409 `INSUFFICIENT_STOCK`, `CART_ALREADY_CHECKED_OUT`; 422 `VALIDATION_ERROR`; 503 `LOCK_TIMEOUT` |
+| `DELETE /carts/{cart_id}/items/{product_id}` | Remove an item. Removing an item that is not in the cart also succeeds. | 204 | 404 `CART_NOT_FOUND`; 409 `CART_ALREADY_CHECKED_OUT`; 422 `VALIDATION_ERROR`; 503 `LOCK_TIMEOUT` |
 | `POST /carts/{cart_id}/checkout` | Place the order (see below). | 201 (order); 200 on a replayed retry | 404 `CART_NOT_FOUND`; 409 `CART_ALREADY_CHECKED_OUT`, `INSUFFICIENT_STOCK`, `COUPON_ALREADY_REDEEMED`, `PRICE_CHANGED`; 422 `CART_EMPTY`, `COUPON_NOT_FOUND`, `IDEMPOTENCY_KEY_REUSED`, `VALIDATION_ERROR`; 503 `LOCK_TIMEOUT` |
 | `GET /orders/{order_id}` | Retrieve an order with its lines and totals. | 200 | 404 `ORDER_NOT_FOUND` |
 
 **Checkout request.** The header `Idempotency-Key` is required (1 to 255
 characters, chosen by the client, for example a UUID). The body is
 `{"expected_total_cents": 12345, "coupon_code": "SAVE10-..."}`, where
-`coupon_code` is optional. `expected_total_cents` must equal the total the
+`coupon_code` is optional (1 to 64 characters after trimming spaces).
+`expected_total_cents` is 0 to 2^63 − 1 and must equal the total the
 customer was shown (from `GET /carts/{cart_id}`, with the same coupon). If the
 current total differs, checkout returns 409 `PRICE_CHANGED` with the new
 breakdown and changes nothing. Sending the same request again with the same key
@@ -88,7 +89,7 @@ Authentication is not implemented.
 | `GET /admin/coupons` | List all coupons, ordered by milestone. | 200 | |
 | `GET /admin/orders` | List all orders, oldest first. | 200 | |
 | `GET /admin/report` | Items sold per product, gross revenue, total discount, net revenue, coupon counts, total orders and the next milestone. | 200 | |
-| `PATCH /admin/products/{product_id}` body `{"price_cents": 2999, "stock": 10}` | Change the price, the stock, or both. Useful for trying out the "price or stock changed before checkout" cases. | 200 | 404 `PRODUCT_NOT_FOUND`; 422 `VALIDATION_ERROR` |
+| `PATCH /admin/products/{product_id}` body `{"price_cents": 2999, "stock": 10}` | Change the price (1 to 10^12 cents), the stock (0 to 10^9), or both. Useful for trying out the "price or stock changed before checkout" cases. | 200 | 404 `PRODUCT_NOT_FOUND`; 422 `VALIDATION_ERROR` |
 
 `GET /health` returns `{"status": "ok"}` when the database answers.
 
@@ -96,7 +97,7 @@ Authentication is not implemented.
 
 | Code | Status | Meaning |
 |---|---|---|
-| `VALIDATION_ERROR` | 422 | The request is malformed: a missing or wrongly typed field, a malformed id in the URL, a missing `Idempotency-Key`. `details.errors` lists each problem. Integers are strict: `"2"`, `2.5` and `true` are rejected. |
+| `VALIDATION_ERROR` | 422 | The request is malformed: a missing or wrongly typed field, a malformed or out-of-range id in the URL (product ids are 1 to 2^31 − 1), a value outside its bounds, a missing `Idempotency-Key`, an empty or whitespace-only coupon code. `details.errors` lists each problem. Integers are strict: `"2"`, `2.5` and `true` are rejected. |
 | `CART_EMPTY` | 422 | Checkout of a cart with no items. |
 | `COUPON_NOT_FOUND` | 422 | The coupon code does not exist. Codes are compared after trimming spaces and upper-casing. |
 | `IDEMPOTENCY_KEY_REUSED` | 422 | The cart was already checked out with this key, but this request has a different `coupon_code` or `expected_total_cents`. |

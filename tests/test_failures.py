@@ -1,6 +1,7 @@
-"""Checkouts that cannot finish: a lock wait that times out and a deadlock.
-In each case the client gets the error envelope, nothing is written, and the same
-request succeeds once the cause is gone."""
+"""Checkouts that cannot finish: a lock wait that times out, a deadlock, and an
+unexpected exception. In each case the client gets the error envelope, nothing is
+written, and the same request succeeds once the cause is gone."""
+import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -79,3 +80,35 @@ def test_checkout_chosen_as_deadlock_victim_changes_nothing(client, db, caplog):
     r = checkout(client, cart_id, key="k", expected_total=8999 + 2499)
     assert r.status_code == 201, r.text
     assert (stock_of(client, 1), stock_of(client, 2)) == (49, 99)
+
+
+def test_unexpected_error_mid_checkout_is_a_500_and_changes_nothing(client, monkeypatch, caplog):
+    import app.checkout
+    from app.db import engine
+
+    def fail(order):
+        raise RuntimeError("internal detail that must not leak")
+
+    cart_id = new_cart(client, {1: 1})
+    # order_response runs after the order, the stock decrement and the cart status
+    # have been flushed, so the transaction has written rows when this raises.
+    monkeypatch.setattr(app.checkout, "order_response", fail)
+    r = checkout(client, cart_id, key="k", expected_total=8999)
+    monkeypatch.undo()
+
+    assert r.status_code == 500
+    assert r.json() == {"error": {"code": "INTERNAL_ERROR",
+                                  "message": "An unexpected error occurred.", "details": {}}}
+    assert "internal detail" not in r.text
+    assert_nothing_written(client, cart_id, {1: 50})
+    assert engine.pool.checkedout() == 0           # the failed transaction gave its connection back
+
+    # The same client, on the same keep-alive connection, carries on.
+    for _ in range(20):
+        assert client.get("/products").status_code == 200
+    r = checkout(client, cart_id, key="k", expected_total=8999)
+    assert r.status_code == 201, r.text
+
+    # Logged once, by the app, with the traceback. uvicorn never saw the exception.
+    [record] = [rec for rec in caplog.records if rec.levelno >= logging.ERROR]
+    assert record.name == "app.errors" and "internal detail" in str(record.exc_info[1])

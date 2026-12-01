@@ -52,7 +52,15 @@ def install_handlers(app: FastAPI) -> None:
         logger.exception("database error", exc_info=exc)
         return error_response(500, "INTERNAL_ERROR", "An unexpected error occurred.")
 
-    @app.exception_handler(Exception)
-    def unexpected_error(request: Request, exc: Exception):
-        logger.exception("unhandled error", exc_info=exc)
-        return error_response(500, "INTERNAL_ERROR", "An unexpected error occurred.")
+    # Not @app.exception_handler(Exception): Starlette runs that handler in its outermost
+    # middleware, which sends the 500 and then re-raises the exception. uvicorn answers
+    # the re-raise by closing the connection, so the client's next request on that
+    # keep-alive connection failed with "connection reset by peer". Catching the
+    # exception here returns the 500 like any other response and keeps the connection.
+    @app.middleware("http")
+    async def unexpected_error(request: Request, call_next):
+        try:
+            return await call_next(request)
+        except Exception:
+            logger.exception("unhandled error")
+            return error_response(500, "INTERNAL_ERROR", "An unexpected error occurred.")

@@ -14,9 +14,10 @@ def transaction() -> Iterator[Session]:
     """One read-write transaction. Commits when the block ends, rolls back if it raises."""
     with Session(engine) as session, session.begin():
         session.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
-        # A request waiting on a row lock gives up after 5s and gets a 503,
-        # instead of holding its connection forever.
-        session.execute(text("SET LOCAL lock_timeout = '5s'"))
+        # A request waiting on a row lock gives up after LOCK_TIMEOUT_MS (5s by default)
+        # and gets a 503, instead of holding its connection forever. SET takes no bind
+        # parameters; the value is an int validated by Settings.
+        session.execute(text(f"SET LOCAL lock_timeout = {settings.lock_timeout_ms}"))
         yield session
 
 

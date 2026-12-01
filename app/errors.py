@@ -44,7 +44,9 @@ def install_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(OperationalError)
     def operational_error(request: Request, exc: OperationalError):
-        if getattr(exc.orig, "sqlstate", None) in RETRYABLE_SQLSTATES:
+        sqlstate = getattr(exc.orig, "sqlstate", None)
+        if sqlstate in RETRYABLE_SQLSTATES:
+            logger.warning("database busy, SQLSTATE %s", sqlstate, extra={"sqlstate": sqlstate})
             return error_response(503, "LOCK_TIMEOUT",
                                   "The resource is busy. Nothing was changed; retry the request.")
         logger.exception("database error", exc_info=exc)

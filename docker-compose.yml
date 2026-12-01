@@ -22,6 +22,7 @@ services:
       DATABASE_URL: postgresql+psycopg://shop:shop@db:5432/shop
       REWARD_EVERY_NTH_ORDER: ${REWARD_EVERY_NTH_ORDER:-5}
       REWARD_DISCOUNT_PERCENT: ${REWARD_DISCOUNT_PERCENT:-10}
+      LOCK_TIMEOUT_MS: ${LOCK_TIMEOUT_MS:-5000}
     ports:
       - "8000:8000"
     command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
@@ -36,6 +37,7 @@ services:
       DATABASE_URL: postgresql+psycopg://shop:shop@db:5432/shop_test
       REWARD_EVERY_NTH_ORDER: 3
       REWARD_DISCOUNT_PERCENT: 10
+      LOCK_TIMEOUT_MS: 1500
     command: pytest -v
 
 volumes:

@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from sqlalchemy import text
 
-from app import products
+from app import carts, products
 from app.db import transaction
 from app.errors import install_handlers
 from app.seed import seed_products
@@ -20,6 +20,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Checkout and Rewards Service", lifespan=lifespan)
 install_handlers(app)
 app.include_router(products.router)
+app.include_router(carts.router)
 
 
 @app.get("/health")

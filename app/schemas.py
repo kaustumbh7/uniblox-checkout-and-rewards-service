@@ -3,6 +3,11 @@ extra="forbid" rejects misspelled fields instead of ignoring them."""
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 
+class ItemQuantity(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    quantity: StrictInt = Field(ge=1, le=1000)
+
+
 class ProductUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     price_cents: StrictInt | None = Field(default=None, gt=0)

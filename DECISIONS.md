@@ -479,92 +479,111 @@ more than two instances or production load.
 
 ## 9. How AI was used
 
-> **DRAFT NOTES FOR THE CANDIDATE TO REWRITE IN THEIR OWN WORDS.**
-> These notes list only what happened during the implementation session. Add
-> anything from the design and planning stages yourself.
+I built this with Claude (Claude Code) at every stage: design, planning,
+implementation and review. The process was set up so that AI output had to pass
+a check before I accepted it.
 
-- The design (spec) and a task-by-task implementation plan were written first
-  and approved. An AI coding agent (Claude) then implemented the plan task by
-  task on `main`, writing each test before the code and watching it fail, and
-  committing once per task.
-- The agent recorded every deviation from the plan as a "ruling" with its
-  reason. The ones that changed the design:
-  - It added `uq_orders_coupon_code`. It noticed that the planned
-    `uq_coupons_redeemed_order_id` would not stop two orders from redeeming one
-    coupon, even though the design said invariant 4 was constraint-backed.
-  - It made the stock decrement a relative update (`stock = stock - n`), so that
-    `ck_products_stock_non_negative` really is a backstop. Assigning a value
-    computed in Python would make a missing lock a silent lost update.
-  - It moved the empty-cart check before the coupon lookup to match the spec's
-    order of checks, where the plan had it after.
-- Bugs the agent hit: the `alembic` command did not have the project on its
-  Python path (the tests had hidden this, because pytest adds it); this was
-  found by the plan's step of starting the real service and calling it with
-  `curl`, and fixed with `prepend_sys_path` in `alembic.ini`. A test for a
-  whitespace-only `Idempotency-Key` could not be sent at all, because httpx
-  refuses such a header; the case was dropped, since servers trim header
-  whitespace anyway.
-- Bugs found by the final code review, after all tasks were done:
-  - Large numbers returned 500. The migration declared the money columns as
-    `BIGINT`, but the generated models used plain `Mapped[int]`, which
-    SQLAlchemy treats as 32-bit `INTEGER`. So a price of 2^31 cents (about
-    21.5 million in currency units) or more, or a large product id in the URL,
-    failed in the database.
-    Fixed by mapping the money columns as `BigInteger` and bounding every input
-    (section 5), with tests written first that failed with 500 and a reset
-    connection.
-  - Checkout locked products `FOR UPDATE`. That also blocked the `FOR KEY SHARE`
-    lock taken when any cart adds that product, so adding to a cart could wait
-    behind a checkout, or time out with 503. Fixed with `FOR NO KEY UPDATE`; the
-    new test failed with 503 `LOCK_TIMEOUT` after 5 seconds before the fix.
-  - A whitespace-only coupon code was treated as an unknown coupon instead of
-    invalid input. Fixed by trimming before the length check.
-- Findings from a later session that closed four weaknesses this document
-  used to list:
-  - **The "connection reset" after a 500 was a server defect, not a test
-    artefact.** The catch-all handler was registered with
-    `@app.exception_handler(Exception)`. Starlette runs such a handler in
-    `ServerErrorMiddleware`, which sends the handler's response and then
-    re-raises the exception ("so servers can log it"). uvicorn, seeing an
-    exception after the response had started, logged "Exception in ASGI
-    application" and closed the connection. The 500 carried no
-    `Connection: close`, so httpx reused the connection, and the next request
-    on it failed with `ECONNRESET`. Evidence: forcing an exception inside
-    checkout, the 500 body arrived every time (200 of 200), and the next
-    request on the same client was reset in 175 of 200 tries (2 more got
-    "server disconnected"); with the product-id bound temporarily lifted,
-    every reset was the request right after a 500, never the 500 itself.
-    Each 500 was also logged twice, by the app and by uvicorn. After moving the
-    catch-all into an HTTP middleware, the same probe gave 90 of 90 500s and
-    no resets.
-  - A transaction-level advisory lock for migrations is only correct inside
-    Alembic's transaction; the first placement tried (before
-    `context.configure()`) made every migration exit 0 and commit nothing.
-  - The oversell test needed strengthening for the two-instance case: with a
-    process-local lock in place of the product row lock, a single round of
-    the race was caught in only 1 of 3 runs, so it now repeats five rounds.
-  - One full-suite run reported 4 failures because `docker compose run`
-    without `--build` had reused an image built for a throwaway probe. The
-    commit made just before it was re-checked with `--build` and was green.
-    From then on, every run used an image built from the files under test.
-- **Mutation checks.** To prove the concurrency tests can fail, each lock was
-  removed in turn, the tests were run, and the change was reverted:
+### How the work was organised
 
-  | Mutation | Result |
-  |---|---|
-  | Remove `FOR UPDATE` on products in `build_quote` (now `FOR NO KEY UPDATE`; removing it was re-checked after that change and is still caught; this was before the test was repeated over five rounds) | `test_concurrent_checkouts_never_oversell` failed in 5 of 5 runs: 3 orders succeeded as expected, but some losers got 500 instead of 409. Every 500 was `ck_products_stock_non_negative` rejecting the decrement, so stock was never oversold; the constraint caught it. |
-  | Remove `FOR UPDATE` in `lock_cart` | Three tests failed in 4 of 4 runs. Parallel retries got `[201, 409 × 9]` instead of one 201 and nine 200 replays. Parallel checkouts of one cart with different keys got `[201, 500 × 5]`, the 500s being `uq_orders_cart_id`. In the edit-versus-checkout race, a cart edit succeeded after the cart had been checked out. |
-  | Remove `FOR UPDATE` on the coupon | The planned two-cart race test still passed in 3 of 3 runs, because two requests rarely overlap in the few milliseconds that matter. A stronger test (10 rounds of 4 carts racing for one coupon) was added; it failed in 3 of 3 runs with `[201, 409, 409, 500]`, the 500 being `uq_orders_coupon_code`. With that constraint also dropped, all four checkouts redeemed the same coupon. |
-  | Remove the advisory lock in coupon generation | The planned single-burst test failed in only 2 of 3 runs, so it was repeated over five milestones; it then failed in 5 of 5 runs, with between one and six 500s from `uq_coupons_milestone`. |
-  | Lock each product in its own statement, in the order the items were added to the cart (`ORDER BY ctid` on `cart_items`), instead of one statement in ascending id order | `test_overlapping_multi_product_checkouts_do_not_deadlock` failed in 14 of 14 runs. In 8 runs where the server log was counted, 16 or 17 of the 20 checkouts got 503 `LOCK_TIMEOUT`: between 2 and 11 per run were deadlock victims (SQLSTATE `40P01`) and the rest timed out (`55P03`) queued behind them. Reverted, the test passed in 10 of 10 runs. |
-  | Replace the advisory lock in coupon generation with a `threading.Lock` inside each process (passes on one process, should fail on two) | `test_parallel_coupon_generation_yields_one_per_milestone[one_instance]` passed and `[two_instances]` failed in 3 of 3 runs, with 500s from `uq_coupons_milestone`. |
-  | Replace the product row lock with a `threading.Lock` around each process's checkout | `test_concurrent_checkouts_never_oversell[two_instances]` failed in only 1 of 3 runs with one round of the race; after repeating it for five rounds, in 6 of 6 runs, with 500s from `ck_products_stock_non_negative`. `[one_instance]` passed every time, as expected. |
-  | Remove the advisory lock in `alembic/env.py` | `test_concurrent_upgrades_of_an_empty_database_all_succeed` failed in 7 of 7 runs: 1 to 5 of the 6 processes exited 1 with a `UniqueViolation` on `pg_type_typname_nsp_index`. |
-  | Use `READ COMMITTED` instead of the snapshot in the report (extra check) | `test_report_consistent_while_checkouts_run` failed in 5 of 5 runs: items sold and total orders were read at different moments and disagreed by one. |
+1. **Design before code.** I chose FastAPI and Docker. The AI proposed
+   PostgreSQL over SQLite or in-memory state and set out the trade-offs
+   (section 3.1), and it listed the points the brief leaves open with a
+   proposed answer for each (section 2). I reviewed those and approved the
+   design before any code was written.
+2. **A written plan.** The design became a task-by-task plan that fixed the
+   interfaces, the lock order and the tests for each task.
+3. **Test-first implementation.** The AI implemented the plan one task at a
+   time, writing each test first and running it to see it fail, with one
+   commit per task. Where it departed from the plan it had to record the
+   change and the reason.
+4. **Independent review.** A separate AI reviewer with no knowledge of the
+   implementation session read every file, reasoned through the interleavings
+   and probed the running service with malformed and oversized input.
+5. **Mutation checks.** Each lock was removed in turn to prove that a test
+   fails without it (table below).
 
-- > **TODO (candidate):** add a real example, from your own work on this
-  > project, where you corrected or redirected AI output, and what you changed.
-  > Do not keep this placeholder in the submitted version.
+### Where I redirected the AI
+
+When the first complete version was done, the AI's summary listed four known
+weaknesses and proposed leaving them documented: the 503 lock-timeout path had
+no test; some unexpected errors had reached the client as a reset connection
+and the cause was unknown; the deadlock test had never been shown to fail; and
+behaviour across several instances was argued, not tested. I did not accept
+that and had all four closed. That decision turned up a real defect:
+
+- **The reset connection was a server bug.** The catch-all handler was
+  registered with `@app.exception_handler(Exception)`. Starlette sends that
+  handler's response and then re-raises the exception; uvicorn sees an
+  exception after the response has started and closes the connection. The 500
+  body arrived, but the client's next request on the same connection failed.
+  With an exception forced inside checkout, the request after the 500 failed
+  in 177 of 200 tries. The catch-all is now an HTTP middleware that does not
+  re-raise; the same probe then gave no resets, and
+  `test_unexpected_error_mid_checkout_is_a_500_and_changes_nothing` covers it.
+- The lock-timeout and deadlock paths now have tests, the four core races run
+  across two app processes, and concurrent migrations are serialised
+  (sections 4 and 8).
+
+### AI output that was wrong, and what caught it
+
+- **Large amounts returned 500.** The migration declared the money columns as
+  `BIGINT`, but the generated models used plain `Mapped[int]`, which SQLAlchemy
+  sends as 32-bit `INTEGER`. A price of 2^31 cents or more, or a very large
+  product id in the URL, failed in the database. The independent review found
+  it. The fix maps the columns as `BigInteger` and bounds every input
+  (section 5); the tests were written first and failed with 500.
+- **Two planned race tests were too weak.** With the coupon lock removed, the
+  two-cart coupon test still passed, and the coupon-generation test failed in
+  only 2 of 3 runs. The mutation checks exposed this, and both tests were
+  strengthened until they failed on every run. A test that passes is not
+  evidence until it has been seen to fail.
+- **A planned constraint did not do its job.** The design said "a coupon is
+  redeemed by at most one order" was backed by a constraint, but the planned
+  `uq_coupons_redeemed_order_id` would not stop two orders redeeming one
+  coupon. `uq_orders_coupon_code` was added. With the coupon lock and that
+  constraint both removed, four checkouts redeemed the same coupon.
+- **A sentence in this document was false.** An earlier draft said cart edits
+  lock only the cart. The review showed that adding a product could wait
+  behind a checkout of that product, because checkout's `FOR UPDATE` blocks
+  the key-share lock a foreign key takes. The lock is now `FOR NO KEY UPDATE`;
+  the new test failed with 503 before the fix.
+- **A plausible lock that did nothing.** The first placement of the migration
+  advisory lock (before `context.configure()`) made every migration process
+  exit 0 and commit nothing. Checking the database afterwards, not the exit
+  code, caught it.
+- **Tests hid a start-up failure.** The `alembic` command could not import the
+  app, although the tests passed, because pytest adds the project to the
+  Python path. Starting the real service and calling it with `curl` exposed
+  it.
+- **A misleading red run.** One full-suite run reported 4 failures because
+  `docker compose run` without `--build` had reused an image from a throwaway
+  probe. Every run since builds the image from the files under test.
+
+### Mutation checks
+
+Each change below was applied, the tests were run, and the change was
+reverted.
+
+| Mutation | Result |
+|---|---|
+| Remove `FOR UPDATE` on products in `build_quote` (now `FOR NO KEY UPDATE`; removing it was re-checked after that change and is still caught; this was before the test was repeated over five rounds) | `test_concurrent_checkouts_never_oversell` failed in 5 of 5 runs: 3 orders succeeded as expected, but some losers got 500 instead of 409. Every 500 was `ck_products_stock_non_negative` rejecting the decrement, so stock was never oversold; the constraint caught it. |
+| Remove `FOR UPDATE` in `lock_cart` | Three tests failed in 4 of 4 runs. Parallel retries got `[201, 409 × 9]` instead of one 201 and nine 200 replays. Parallel checkouts of one cart with different keys got `[201, 500 × 5]`, the 500s being `uq_orders_cart_id`. In the edit-versus-checkout race, a cart edit succeeded after the cart had been checked out. |
+| Remove `FOR UPDATE` on the coupon | The planned two-cart race test still passed in 3 of 3 runs, because two requests rarely overlap in the few milliseconds that matter. A stronger test (10 rounds of 4 carts racing for one coupon) was added; it failed in 3 of 3 runs with `[201, 409, 409, 500]`, the 500 being `uq_orders_coupon_code`. With that constraint also dropped, all four checkouts redeemed the same coupon. |
+| Remove the advisory lock in coupon generation | The planned single-burst test failed in only 2 of 3 runs, so it was repeated over five milestones; it then failed in 5 of 5 runs, with between one and six 500s from `uq_coupons_milestone`. |
+| Lock each product in its own statement, in the order the items were added to the cart (`ORDER BY ctid` on `cart_items`), instead of one statement in ascending id order | `test_overlapping_multi_product_checkouts_do_not_deadlock` failed in 14 of 14 runs. In 8 runs where the server log was counted, 16 or 17 of the 20 checkouts got 503 `LOCK_TIMEOUT`: between 2 and 11 per run were deadlock victims (SQLSTATE `40P01`) and the rest timed out (`55P03`) queued behind them. Reverted, the test passed in 10 of 10 runs. |
+| Replace the advisory lock in coupon generation with a `threading.Lock` inside each process (passes on one process, should fail on two) | `test_parallel_coupon_generation_yields_one_per_milestone[one_instance]` passed and `[two_instances]` failed in 3 of 3 runs, with 500s from `uq_coupons_milestone`. |
+| Replace the product row lock with a `threading.Lock` around each process's checkout | `test_concurrent_checkouts_never_oversell[two_instances]` failed in only 1 of 3 runs with one round of the race; after repeating it for five rounds, in 6 of 6 runs, with 500s from `ck_products_stock_non_negative`. `[one_instance]` passed every time, as expected. |
+| Remove the advisory lock in `alembic/env.py` | `test_concurrent_upgrades_of_an_empty_database_all_succeed` failed in 7 of 7 runs: 1 to 5 of the 6 processes exited 1 with a `UniqueViolation` on `pg_type_typname_nsp_index`. |
+| Use `READ COMMITTED` instead of the snapshot in the report (extra check) | `test_report_consistent_while_checkouts_run` failed in 5 of 5 runs: items sold and total orders were read at different moments and disagreed by one. |
+
+### What I take from this
+
+The AI was most useful for breadth: listing ambiguities, proposing
+alternatives and writing tests. It was least reliable where code looked right
+and had not been run against the case that breaks it. Each defect above was
+found by running something: a probe with oversized input, a test with the lock
+removed, a second process, or the real service started from a clean state. None
+was found by reading the generated code and judging it plausible.
 
 ## 10. What to examine first with two more hours
 

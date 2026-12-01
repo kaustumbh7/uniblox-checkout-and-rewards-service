@@ -52,7 +52,11 @@ def build_quote(session: Session, cart_id: uuid.UUID, coupon_code: str | None, *
         # order, so two checkouts that share products queue up instead of deadlocking.
         # The rows returned are the latest committed versions, so the stock read below
         # cannot change until this transaction ends.
-        query = query.with_for_update(of=Product)
+        # key_share=True makes this FOR NO KEY UPDATE rather than FOR UPDATE. It still
+        # blocks other checkouts and any stock or price update of these rows, but not the
+        # FOR KEY SHARE lock that adding the product to some other cart takes through
+        # the cart_items foreign key, so cart edits do not queue behind checkouts.
+        query = query.with_for_update(of=Product, key_share=True)
 
     lines = [
         QuoteLine(product_id=product.id, name=product.name,

@@ -2,6 +2,9 @@
 
 Carts and expected totals are prepared one at a time; only the racing calls go
 through run_parallel, which releases all threads at the same moment."""
+import time
+import uuid
+
 from tests.helpers import checkout, earn_coupon, new_cart, place_orders, run_parallel, stock_of
 
 
@@ -119,3 +122,21 @@ def test_cart_edit_racing_checkout_is_consistent(client):
             assert co.status_code == 409 and co.json()["error"]["code"] == "PRICE_CHANGED"
             assert client.get(f"/carts/{cart_id}").json()["status"] == "OPEN"
     assert stock_of(client, 1) == 50 - orders_placed
+
+
+def test_adding_a_product_does_not_wait_for_a_checkout_of_it(client):
+    # Hold the product locks a checkout takes, inside an open transaction, while another
+    # cart adds the same product. Inserting a cart_items row takes a FOR KEY SHARE lock on
+    # the product through the foreign key; the checkout lock must not conflict with it.
+    from app.db import transaction
+    from app.quote import build_quote
+
+    checking_out = new_cart(client, {1: 1})
+    other = new_cart(client, {})
+    with transaction() as s:
+        build_quote(s, uuid.UUID(checking_out), None, for_checkout=True)
+        started = time.monotonic()
+        r = client.put(f"/carts/{other}/items/1", json={"quantity": 1})
+        waited = time.monotonic() - started
+    assert r.status_code == 200, r.text
+    assert waited < 1

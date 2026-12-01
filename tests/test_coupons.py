@@ -109,6 +109,26 @@ def test_coupon_order_counts_towards_next_milestone(client):
     assert r.status_code == 201 and r.json()["milestone"] == 6
 
 
+def test_whitespace_only_coupon_code_is_invalid(client):
+    cart_id = new_cart(client, {5: 1})
+    r = client.get(f"/carts/{cart_id}", params={"coupon_code": "   "})
+    assert r.status_code == 422 and r.json()["error"]["code"] == "VALIDATION_ERROR"
+    r = client.post(f"/carts/{cart_id}/checkout",
+                    json={"expected_total_cents": 1999, "coupon_code": "   "},
+                    headers={"Idempotency-Key": "k"})
+    assert r.status_code == 422 and r.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert stock_of(client, 5) == 3
+
+
+def test_replay_matches_coupon_code_after_normalising(client):
+    code = earn_coupon(client)
+    cart_id = new_cart(client, {5: 1})
+    first = checkout(client, cart_id, key="k", coupon=code, expected_total=1800)
+    second = checkout(client, cart_id, key="k", coupon=f"  {code.lower()} ", expected_total=1800)
+    assert (first.status_code, second.status_code) == (201, 200)
+    assert second.json() == first.json() and second.headers["Idempotent-Replayed"] == "true"
+
+
 def test_retry_of_coupon_checkout_replays(client):
     code = earn_coupon(client)
     cart_id = new_cart(client, {5: 1})

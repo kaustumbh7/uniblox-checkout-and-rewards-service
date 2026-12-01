@@ -4,7 +4,7 @@ from sqlalchemy import select
 from app.db import transaction
 from app.errors import ApiError
 from app.models import Product
-from app.schemas import ProductUpdate
+from app.schemas import ProductId, ProductUpdate
 
 router = APIRouter()
 
@@ -22,7 +22,7 @@ def list_products():
 
 
 @router.patch("/admin/products/{product_id}", tags=["admin"])
-def update_product(product_id: int, body: ProductUpdate):
+def update_product(product_id: ProductId, body: ProductUpdate):
     with transaction() as s:
         product = s.get(Product, product_id, with_for_update=True)
         if product is None:

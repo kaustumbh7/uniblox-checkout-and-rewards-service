@@ -1,4 +1,5 @@
 import uuid
+from typing import Annotated
 
 from fastapi import APIRouter, Query, Response
 from sqlalchemy import delete
@@ -8,7 +9,7 @@ from app.db import transaction
 from app.errors import ApiError
 from app.models import Cart, CartItem, Product
 from app.quote import Quote, build_quote
-from app.schemas import ItemQuantity
+from app.schemas import CouponCode, ItemQuantity, ProductId
 
 router = APIRouter(tags=["shop"])
 
@@ -55,8 +56,7 @@ def create_cart():
 
 
 @router.get("/carts/{cart_id}")
-def get_cart(cart_id: uuid.UUID,
-             coupon_code: str | None = Query(default=None, min_length=1, max_length=64)):
+def get_cart(cart_id: uuid.UUID, coupon_code: Annotated[CouponCode | None, Query()] = None):
     """Live prices and stock. A coupon_code previews the discount; nothing is reserved."""
     with transaction() as s:
         cart = s.get(Cart, cart_id)
@@ -67,7 +67,7 @@ def get_cart(cart_id: uuid.UUID,
 
 
 @router.put("/carts/{cart_id}/items/{product_id}")
-def set_item(cart_id: uuid.UUID, product_id: int, body: ItemQuantity):
+def set_item(cart_id: uuid.UUID, product_id: ProductId, body: ItemQuantity):
     """Set (not add to) the quantity, so a retried request leaves the same cart."""
     with transaction() as s:
         cart = lock_cart(s, cart_id)
@@ -90,7 +90,7 @@ def set_item(cart_id: uuid.UUID, product_id: int, body: ItemQuantity):
 
 
 @router.delete("/carts/{cart_id}/items/{product_id}", status_code=204)
-def remove_item(cart_id: uuid.UUID, product_id: int):
+def remove_item(cart_id: uuid.UUID, product_id: ProductId):
     """Removing an item that is not in the cart also succeeds."""
     with transaction() as s:
         cart = lock_cart(s, cart_id)

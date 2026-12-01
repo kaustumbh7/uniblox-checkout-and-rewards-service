@@ -1,9 +1,12 @@
 """Table mappings. The schema itself, including every constraint, is defined in
-alembic/versions/0001_initial_schema.py; these classes only describe the columns."""
+alembic/versions/0001_initial_schema.py; these classes only describe the columns.
+
+Money columns are BIGINT in the database. They are mapped as BigInteger explicitly:
+a plain Mapped[int] means INTEGER to SQLAlchemy, which would send 32-bit casts."""
 import uuid
 from datetime import datetime
 
-from sqlalchemy import ForeignKey, func
+from sqlalchemy import BigInteger, ForeignKey, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -15,7 +18,7 @@ class Product(Base):
     __tablename__ = "products"
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
     name: Mapped[str]
-    price_cents: Mapped[int]
+    price_cents: Mapped[int] = mapped_column(BigInteger)
     stock: Mapped[int]
 
 
@@ -40,10 +43,10 @@ class Order(Base):
     idempotency_key: Mapped[str]
     coupon_code: Mapped[str | None]
     discount_percent: Mapped[int | None]
-    expected_total_cents: Mapped[int]
-    subtotal_cents: Mapped[int]
-    discount_cents: Mapped[int]
-    total_cents: Mapped[int]
+    expected_total_cents: Mapped[int] = mapped_column(BigInteger)
+    subtotal_cents: Mapped[int] = mapped_column(BigInteger)
+    discount_cents: Mapped[int] = mapped_column(BigInteger)
+    total_cents: Mapped[int] = mapped_column(BigInteger)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
     items: Mapped[list["OrderItem"]] = relationship(order_by="OrderItem.product_id",
                                                     lazy="selectin")
@@ -54,9 +57,9 @@ class OrderItem(Base):
     order_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("orders.id"), primary_key=True)
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), primary_key=True)
     product_name: Mapped[str]
-    unit_price_cents: Mapped[int]
+    unit_price_cents: Mapped[int] = mapped_column(BigInteger)
     quantity: Mapped[int]
-    line_total_cents: Mapped[int]
+    line_total_cents: Mapped[int] = mapped_column(BigInteger)
 
 
 class Coupon(Base):

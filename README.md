@@ -333,4 +333,4 @@ tests/            live-server tests, including tests/test_concurrency.py
 
 ## Time spent
 
-Approximately ___ hours.
+Approximately 2 hours.

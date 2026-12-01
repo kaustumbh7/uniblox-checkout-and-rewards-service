@@ -1,11 +1,25 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from sqlalchemy import text
 
+from app import products
 from app.db import transaction
 from app.errors import install_handlers
+from app.seed import seed_products
 
-app = FastAPI(title="Checkout and Rewards Service")
+
+# Starlette requires the lifespan hook to be async; the work inside it is plain sync code.
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    with transaction() as s:
+        seed_products(s)
+    yield
+
+
+app = FastAPI(title="Checkout and Rewards Service", lifespan=lifespan)
 install_handlers(app)
+app.include_router(products.router)
 
 
 @app.get("/health")

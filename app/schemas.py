@@ -1,0 +1,15 @@
+"""Request bodies. StrictInt rejects "2", 2.5 and true instead of coercing them;
+extra="forbid" rejects misspelled fields instead of ignoring them."""
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
+
+
+class ProductUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    price_cents: StrictInt | None = Field(default=None, gt=0)
+    stock: StrictInt | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def at_least_one_field(self):
+        if self.price_cents is None and self.stock is None:
+            raise ValueError("Provide price_cents, stock, or both.")
+        return self

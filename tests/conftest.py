@@ -60,7 +60,13 @@ def base_url():
 
 @pytest.fixture
 def reset_db(base_url):
-    pass
+    from app.db import transaction
+    from app.seed import seed_products
+
+    with transaction() as s:
+        s.execute(text("TRUNCATE products, carts, cart_items, orders, order_items, coupons "
+                       "RESTART IDENTITY CASCADE"))
+        seed_products(s)
 
 
 @pytest.fixture

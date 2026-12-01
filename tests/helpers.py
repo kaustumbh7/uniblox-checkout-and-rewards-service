@@ -25,3 +25,9 @@ def run_parallel(calls: list[Callable[[], T]]) -> list[T]:
     if errors:
         raise errors[0]
     return results
+
+
+def set_product(client, product_id: int, **fields) -> dict:
+    r = client.patch(f"/admin/products/{product_id}", json=fields)
+    assert r.status_code == 200, r.text
+    return r.json()

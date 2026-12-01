@@ -76,3 +76,14 @@ def place_orders(client, count: int) -> list[dict]:
         assert r.status_code == 201, r.text
         orders.append(r.json())
     return orders
+
+
+def earn_coupon(client) -> str:
+    """Place orders up to the next milestone, generate its coupon, return the code."""
+    r = client.post("/admin/coupons")
+    if r.status_code == 409:
+        details = r.json()["error"]["details"]
+        place_orders(client, details["next_milestone"] - details["orders_placed"])
+        r = client.post("/admin/coupons")
+    assert r.status_code == 201, r.text
+    return r.json()["code"]

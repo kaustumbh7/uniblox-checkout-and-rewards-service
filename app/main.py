@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from sqlalchemy import text
 
-from app import carts, checkout, products
+from app import admin, carts, checkout, products
 from app.db import transaction
 from app.errors import install_handlers
 from app.seed import seed_products
@@ -22,6 +22,7 @@ install_handlers(app)
 app.include_router(products.router)
 app.include_router(carts.router)
 app.include_router(checkout.router)
+app.include_router(admin.router)
 
 
 @app.get("/health")

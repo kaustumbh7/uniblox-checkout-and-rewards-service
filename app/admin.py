@@ -1,12 +1,13 @@
 import secrets
 
 from fastapi import APIRouter
-from sqlalchemy import func, select
+from sqlalchemy import BigInteger, cast, func, select
 
+from app.checkout import order_response
 from app.config import settings
-from app.db import transaction
+from app.db import snapshot, transaction
 from app.errors import ApiError
-from app.models import Coupon, Order
+from app.models import Coupon, Order, OrderItem, Product
 
 router = APIRouter(tags=["admin"])
 
@@ -71,3 +72,56 @@ def list_coupons():
         result = [coupon_response(c)
                   for c in s.scalars(select(Coupon).order_by(Coupon.milestone))]
     return result
+
+
+@router.get("/admin/orders")
+def list_orders():
+    with transaction() as s:
+        result = [order_response(o)
+                  for o in s.scalars(select(Order).order_by(Order.created_at, Order.id))]
+    return result
+
+
+def sum_cents(column):
+    # SUM over a BIGINT column is NUMERIC in PostgreSQL, which Python reads as Decimal.
+    # Cast it back to BIGINT so money stays an int; COALESCE makes an empty sum 0, not null.
+    return cast(func.coalesce(func.sum(column), 0), BigInteger)
+
+
+@router.get("/admin/report")
+def report():
+    """Derived from orders and coupons on every call; nothing is stored or cached."""
+    n = settings.reward_every_nth_order
+    # One REPEATABLE READ snapshot: every query below sees the same set of committed
+    # orders and coupons, even while checkouts are committing.
+    with snapshot() as s:
+        total_orders, gross, discount, net = s.execute(
+            select(func.count(), sum_cents(Order.subtotal_cents),
+                   sum_cents(Order.discount_cents), sum_cents(Order.total_cents))
+        ).one()
+        items_sold = s.execute(
+            select(OrderItem.product_id, Product.name, func.sum(OrderItem.quantity))
+            .join(Product, Product.id == OrderItem.product_id)
+            .group_by(OrderItem.product_id, Product.name)
+            .order_by(OrderItem.product_id)
+        ).all()
+        coupons_by_status = dict(s.execute(select(Coupon.status, func.count())
+                                           .group_by(Coupon.status)).all())
+        rewarded = set(s.scalars(select(Coupon.milestone)))
+
+    return {
+        "total_orders": total_orders,
+        "items_sold": [{"product_id": product_id, "product_name": name, "quantity": quantity}
+                       for product_id, name, quantity in items_sold],
+        "gross_revenue_cents": gross,
+        "total_discount_cents": discount,
+        "net_revenue_cents": net,
+        "coupons": {"generated": sum(coupons_by_status.values()),
+                    "available": coupons_by_status.get("AVAILABLE", 0),
+                    "redeemed": coupons_by_status.get("REDEEMED", 0)},
+        "reward": {"every_nth_order": n,
+                   "discount_percent": settings.reward_discount_percent,
+                   "next_milestone": next_milestone_after(total_orders, n),
+                   "coupon_eligible_now": next_unrewarded_milestone(total_orders, n, rewarded)
+                   is not None},
+    }
